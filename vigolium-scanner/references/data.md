@@ -29,6 +29,7 @@ Complete reference for `init`, `import`, `log`, `doctor`, `db`, `finding`, `traf
 - [endpoints](#endpoints)
 - [params](#params)
 - [hosts](#hosts)
+- [match-not-found](#match-not-found)
 - [export (top-level)](#export)
 - [module](#module)
 - [extensions](#extensions)
@@ -109,7 +110,7 @@ Import scan data into the current project's database. The input is **auto-detect
 
 - **Audit output folder** (directory): produced by `vigolium agent audit` (vigolium-audit or piolium leg) — contains `audit-state.json` and `findings-draft/`. Creates a new `agentic_scan` row plus all findings.
 - **JSONL export** (file): each line is an envelope like `{"type": "http_record", "data": {...}}` or `{"type": "finding", "data": {...}}` — the output of `vigolium export --format jsonl`. Findings are deduplicated on save.
-- **Vigolium SQLite database** (`.sqlite`/`.sqlite3`/`.db`, detected by header): a **lossless, idempotent SQLite→SQLite merge** of the scan-result tables, deduped on natural keys (re-importing the same DB is a no-op). Merged rows keep their **original** `project_uuid`. Requires a SQLite destination.
+- **Vigolium SQLite database** (`.sqlite`/`.sqlite3`/`.db`, detected by header): a **lossless, idempotent SQLite→SQLite merge** of the scan-result tables, deduped on natural keys (re-importing the same DB is a no-op). Merged rows keep their **original** `project_uuid`. Requires a SQLite destination. `--host <pattern>` (one per import, `*` wildcards, case-insensitive) merges only that host's records and findings; `--skip-findings` leaves findings out — e.g. `import --db new.sqlite old.sqlite --host acme.test --skip-findings` seeds one host's traffic. Both are refused (exit 2) for any other source.
 - **Archive** (`.tar.gz`/`.tgz`/`.zip`) containing any of the above.
 - **`gs://<project-uuid>/<key>` URL** to any of the above (downloaded, then imported).
 
@@ -218,7 +219,7 @@ A scan reaped by a deadline or SIGKILL leaves its row saying `running`
 
 So `vigolium log <uuid> | cat` terminates promptly. For live progress from a
 program, prefer `--events ndjson` on the scan itself (see
-[agent-loop.md](agent-loop.md)) — it is a structured stream rather than a
+[loop-watch.md](loop-watch.md)) — it is a structured stream rather than a
 rendered log.
 
 ### `--full` is not needed to see WAF notices
@@ -359,7 +360,7 @@ List database records with filtering, sorting, and display options. The target t
 | `--scan-uuid` | string | — | Filter by scan session ID |
 | `--severity` | string | — | Filter findings by severity |
 | `--min-risk` | int | `0` | Show only records with risk score at or above this value |
-| `--min-surface` | int | `0` | Show only records with **attack-surface** score at or above this value (0-100, percent of the attack-surface signals present) |
+| `--min-surface` | int | `0` | Show only records with **attack-surface** score at or above this value (0-100, weighted: about 25 and up is a page worth opening) |
 | `--remark` | string | — | Filter records containing this text in remarks |
 | `--module-type` | string | — | Filter findings by module type (active, passive, nuclei, agent, source-tools, oast, extension) |
 | `--finding-source` | string | — | Filter findings by source (dynamic-assessment, spa, agent, oast, source-tools, extension) |
@@ -378,7 +379,7 @@ List database records with filtering, sorting, and display options. The target t
 
 ### Agent JSON output flags
 
-With `-j`/`--json`, `db ls` emits the same compact, token-aware object as `finding`/`traffic` and accepts the shared shaping flags: `--compact` (metadata only), `--fields a,b,c` (project top-level keys), `--full-body` (complete bodies), `--max-output-bytes N` (cap the whole document at N bytes, dropping whole trailing items). `--with-records` is finding-only. Most `-j` commands (including `db stats`) use the **same envelope** — `{schema_version, command, kind, ok, project_uuid, project_scoped, db_path, total, offset, limit, items, query, query_argv, generated_at, generated_at_ms}`, with `items` canonical and always an array. The old row key (`records`/`findings`/`scans`/`rows`) is no longer emitted by default — it shipped a **second full copy of the array** on the wire; `--json-legacy-keys` (or `VIGOLIUM_JSON_LEGACY_KEYS=1`) restores it at that cost. See [agent-loop.md → The `-j` envelope](agent-loop.md#the--j-envelope).
+With `-j`/`--json`, `db ls` emits the same compact, token-aware object as `finding`/`traffic` and accepts the shared shaping flags: `--compact` (metadata only), `--fields a,b,c` (project top-level keys), `--full-body` (complete bodies), `--max-output-bytes N` (cap the whole document at N bytes, dropping whole trailing items). `--with-records` is finding-only. Most `-j` commands (including `db stats`) use the **same envelope** — `{schema_version, command, kind, ok, project_uuid, project_scoped, db_path, total, offset, limit, items, query, query_argv, generated_at, generated_at_ms}`, with `items` canonical and always an array. The old row key (`records`/`findings`/`scans`/`rows`) is no longer emitted by default — it shipped a **second full copy of the array** on the wire; `--json-legacy-keys` (or `VIGOLIUM_JSON_LEGACY_KEYS=1`) restores it at that cost. See [invariants.md → The `-j` envelope](invariants.md#the--j-envelope).
 
 Notes on this command:
 
@@ -395,24 +396,20 @@ you the wrong shortlist:
 | | `--min-surface` (`surface_score`) | `--min-risk` (`risk_score`) |
 |---|---|---|
 | Asks | "is this record *worth attacking*?" | "is this record *unusual*?" |
-| Computed from | the record itself - the percentage of the surface signals present: input carried or advertised, method, uploads, the host's tech stack, legacy handlers, a session, a login boundary, a non-standard port, response shape, and origin posture (dynamic, permissive CORS, leaked internals, API) | rank-within-batch percentile against whichever records were flushed alongside it |
+| Computed from | the record itself - a weighted sum of what it is (admin tool, debug page, leaked file, API docs, login, upload...) and what input it carried, capped when there is nothing to look at (WAF block, parked, default page, 404...). `surface_reasons` names what counted | rank-within-batch percentile against whichever records were flushed alongside it |
 | Reproducible | **yes** - same record, same score, every scan | no - depends on the batch |
-| Reads back as | percent of surface signals present | a relative percentile |
+| Reads back as | 50+ open first, 25+ worth opening, under 10 nothing there | a relative percentile |
 
-So `--min-surface 50` means "at least half the signals fired" - a stable
-shortlist for picking fuzz targets out of a big crawl. Treat the number as a
-percentage, not a signal count: the signal set grows between releases and the
-scale rescales with it, so a threshold ports across versions but "N of M
-signals" does not.
+So `--min-surface 40` in a scan is mostly records that carried input, plus the
+exposed tools and leaks - a stable shortlist for picking fuzz targets out of a big
+crawl. Scores written by v0.6.1 and older were a percentage of signals present and do
+not compare with these; a rescan rewrites them.
 
-A bare host sweep (`run probe`) only ever observes a GET with no session, so the
-signals that need a request *you* shaped - input carried, a mutating method, an
-upload, a session in hand - cannot fire there. Probe scores therefore top out
-well under 100; compare them against each other, not against scores from a full
-scan. Pair it with the matching sort:
+A bare host sweep (`run probe`) sends one GET with no session, so its scores come
+from what the page is. Pair the filter with the matching sort:
 
 ```bash
-vigolium db ls --min-surface 50 --sort surface_score -n 20
+vigolium db ls --min-surface 25 --sort surface_score -n 20
 ```
 
 ### Examples
@@ -464,7 +461,7 @@ vigolium db stats --watch 10s
 
 **Usage:** `vigolium db migrate [-j]`
 
-Upgrade the store to this vigolium's schema and report the steps applied. Read commands open a query-only pool and never take the write lock; when one meets a store written by an older vigolium it migrates it first through a short-lived writer while `database.auto_migrate_on_read: true` (the default for this release). With that set to `false` the read fails with `error.code: "schema_outdated"` and points here.
+Upgrade the store to this vigolium's schema and report the steps applied. No other command migrates: a read or a write that meets a store written by an older vigolium fails with `error.code: "schema_outdated"` naming `vigolium db migrate --db <path>`, so the migration runs when you choose and never inside a scan's deadline. `VIGOLIUM_AUTO_MIGRATE=1` (or `database.auto_migrate_on_read: true`) lets opens migrate instead.
 
 A store a newer vigolium already migrated is refused with `error.code: "schema_too_new"` (reads still work when its `min_reader_version` allows; writes do not). `-j` emits a mutation document: `changed`, `action` (`migrate` or `noop`), and `items[0]` = `{from_version, to_version, min_reader_version, written_by, applied[], already_current}`. A `--db` path that does not exist is `source_missing`, never a new empty store.
 
@@ -558,9 +555,10 @@ Delete database records with filtering. Destructive operations require `--force`
 
 - VACUUM runs automatically after every delete to reclaim disk space (SQLite).
 - `db clean` with **no selector** is rejected (it never implicitly wipes the DB). Use `--all --force` to delete every row, or `db reset --force` to delete and recreate the database file.
-- `--all` without `--force`: error.
+- `--all` without `--force`: error (`--all --dry-run` needs no `--force`).
+- `--severity` with no mode flag deletes findings only; HTTP records stay.
 - Without `--force`: interactive confirmation prompt.
-- `-j`: one mutation document, `items:[{table, rows}]` plus `rows_matched`/`rows_deleted`, `mode`, `scope`; `--dry-run` gives `dry_run:true, changed:false`.
+- `-j`: one mutation document, `items:[{table, rows}]` with one row per table touched (the mode's own table first), plus `rows_matched`/`rows_deleted` (totals over every table), `mode`, `scope`; `--dry-run` runs the delete and rolls it back, so its counts are exact, and gives `dry_run:true, changed:false`.
 
 ### Examples
 
@@ -918,7 +916,7 @@ vigolium finding verify 3f9a0c2b71de --dry-run
 
 Browse stored HTTP traffic. Shortcut for `vigolium db ls http_records`. To load
 traffic in, see [ingest.md](ingest.md) / [server.md](server.md); to re-send it,
-see [agent-loop.md](agent-loop.md) → *Bulk replay*.
+see [loop-confirm.md](loop-confirm.md#bulk-replay).
 
 **Host facts are output-only, not stored.** A `run probe` sweep reports `a`,
 `aaaa`, `cname` and `tls` inline in its own `--json` stream, but the schema keeps
@@ -930,7 +928,8 @@ probe if you need them. `surface_score`, `response_time_ms` and `parent_uuid`
 **are** stored and queryable.
 
 **`--source probe`** selects a sweep's records; `--sort surface_score` ranks them
-by attackable surface (0-100, percent of the surface signals present). `parent_uuid` chains a followed
+by what to open first (0-100; `surface_reasons` says why, and the table shows the
+top three in `WHY`), and `--unique` folds copies of one page. `parent_uuid` chains a followed
 redirect: `a.example` (301) → `www.a.example` (302) → the 200 that answered.
 
 ### Filter flags (persistent, inherited by replay)
@@ -959,6 +958,7 @@ redirect: `a.example` (301) → `www.a.example` (302) → the 200 that answered.
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
+| `--unique` | bool | `false` | One row per page: copies of a page (same status, markup and wording, on any host or path) become the first of them in the `--sort` order, with `similar_count` saying how many there are. Totals, `--offset` and `--cursor` count pages. Not with `--group-by` or `--burp-bridge-url` |
 | `--tree` | bool | `false` | Display as host/path hierarchy tree |
 | `--raw` | bool | `false` | Full raw HTTP request and response |
 | `--burp` | bool | `false` | Burp Suite-style colored format |
@@ -1134,7 +1134,7 @@ one counts, the other prints.
 Re-sending stored traffic — both `traffic --replay` (human comparison table,
 `--with-browser`) and the top-level `vigolium replay` (structured JSONL diffs) —
 is documented with the rest of the confirm/hand-off workflow in
-**[agent-loop.md](agent-loop.md)** → *Bulk replay*.
+**[loop-confirm.md](loop-confirm.md#bulk-replay)**.
 
 Burp-bridge **listing** sync flags stay here because they operate on the
 `traffic` listing, not on replay:
@@ -1254,6 +1254,7 @@ vigolium params --host api.example.com
 vigolium params --type integer,uuid,sequential_id -j    # IDOR candidates
 vigolium params --endpoint <endpoint-id> --show-values
 vigolium params --location query,json --min-occurrences 3
+vigolium params --paths --method POST,PUT -j             # JSON body shapes per operation
 ```
 
 - One row per (endpoint, location, name); `endpoint_id` is the `endpoints` id.
@@ -1269,6 +1270,9 @@ vigolium params --location query,json --min-occurrences 3
 - Filters: everything `endpoints` takes, plus `--endpoint <id|template>`,
   `--location <list>`, `--type <value types>` (dominant type; an unknown name is
   a usage error listing the set) and `--min-occurrences N`.
+- `--paths`: JSON body shapes per operation, never values — `method`, `template`, `key_path`
+  (`user.name`; arrays share their path), `json_type`/`json_types`, `sample_count` of
+  `operation_records` (fewer = optional key); `records_without_paths` counts older rows.
 
 ## hosts
 
@@ -1277,27 +1281,63 @@ vigolium params --location query,json --min-occurrences 3
 Reads stored host facts, one row per host:port (the latest observation; `--history`
 for every run's): DNS answers (`vigolium dns`, the probe phase — port 0 for a
 DNS-only row), the TLS handshake and certificate (`fingerprint`, `run probe
---tls-probe`), the fingerprint report and the not-found baseline. Never sends a
-request.
+--tls-probe`), the icon hash (`fingerprint`, `run probe --favicon`), the
+fingerprint report and the not-found baseline. Never sends a request.
 
 | Flag | Effect |
 |---|---|
 | `--host <pattern>` | Hostname or `*` wildcard (same as the positional) |
 | `--scan-uuid <uuid>` | Only one run's observations |
-| `--has dns\|tls\|fingerprint\|not-found` | Only hosts carrying that fact |
+| `--has dns\|tls\|cdn\|csp\|favicon\|fingerprint\|not-found` | Only hosts carrying that fact (`favicon`: the probe's `--favicon` read) |
 | `--soft-404` | Only origins answering 2xx/3xx to a missing path |
 | `--sans` | Distinct certificate DNS names, one per line (wildcards dropped) |
 | `--fields`, `--compact`, `--format tsv`, `-n`, `--offset` | Shaping and paging |
 
 Rows lift the survey facts to the top — `title`, `server`, `status_code`,
-`technology`, `favicon_mmh3`, `soft_not_found`, `tls_version`, `cert_not_after`,
-`sans` — beside `a`/`aaaa`/`cname`/`mx`/`ns`/`txt`/`soa`/`caa` and the nested
-`tls`, `fingerprint` and `not_found` documents (`--compact` drops the nested ones).
+`technology`, `favicon_mmh3`, `soft_not_found`, `tls_version`, `http2`, `cert_not_after`,
+`sans`, `cdn_name`, `cdn_type` — beside `a`/`aaaa`/`cname`/`mx`/`ns`/`txt`/`soa`/`caa`, `favicon`
+(`url`, `mmh3`, `md5`, `sha256`, `size`; the probe's read, else the fingerprint
+report's), `csp` and the nested `tls`, `fingerprint` and `not_found` documents
+(`--compact` drops the nested ones).
 
 ```bash
 vigolium hosts -j --compact
 vigolium hosts '*.example.com' --format tsv --fields hostname,port,title,favicon_mmh3
 vigolium hosts --has tls --sans
+```
+
+## match-not-found
+
+**Usage:** `<producer> | vigolium match-not-found [flags]`
+
+Says whether each response read from stdin is its origin's not-found page, for
+responses vigolium did not record. Same decision as `traffic --fields
+matches_not_found`: a 404/410 is not-found; any other status is compared with
+the baseline `vigolium fingerprint` stored for the URL's host:port. Never sends
+a request; `--db`/`-S` select the store as for `hosts`.
+
+Input, one JSON object per line:
+
+```json
+{"id": "r1", "url": "https://app.example/x", "status": 200, "headers": {"Content-Type": "text/html", "Set-Cookie": ["a=1", "b=2"]}, "body_b64": "PGh0bWw+..."}
+```
+
+- `headers` values are a string or a list of strings.
+- Omit `body_b64` (or send `null`) when you have no body; `""` is an empty body.
+- A decoded body over 30 MiB is cut to 30 MiB (the transport's own read cap).
+
+`-j` items, one per answered line, in input order:
+`{"id", "url", "matches": bool, "known": bool, "reason"}`. `reason` is
+`status-404`, `status-410`, `signature` (compared; `matches` is the verdict),
+`no-baseline` or `no-body` (`known: false` — no answer, `matches` means
+nothing). A line that does not parse is counted in top-level `failed` and listed
+in `failures[]` (`line`, `id`, `error`, first 20); the others are still answered.
+`--fields` and `--format tsv` shape the rows as on other read commands.
+
+```bash
+my-fetcher | vigolium match-not-found -j --fields id,matches,known
+vigolium match-not-found -S --db run.sqlite -j < responses.jsonl
+vigolium match-not-found --format tsv < responses.jsonl    # id, matches, known, reason, url
 ```
 
 ## export
@@ -1312,8 +1352,8 @@ Top-level export command. Exports database tables and module registry as JSONL, 
 |------|-------|------|---------|-------------|
 | `--format` | — | string | `jsonl` | Format(s), comma-separated: `html`, `report`, `pdf`, `jsonl`, `markdown` (alias `md`), `bundle` (alias `gz`), `fs` (flat request/response + finding tree). Multiple formats read the DB once; `-o` becomes the shared base path and each format appends its own extension |
 | `--output` | `-o` | string | — | Output file or `gs://<project>/<key>` URL (required for html); supports `{ts}`/`{project-uuid}` placeholders |
-| `--only` | — | []string | all | Export only these tables (repeatable: http, findings, scans, modules, oast, source-repos, scopes) |
-| `--exclude` | — | []string | `[module]` | Exclude items by type (comma-separated, e.g. `module,scan`) |
+| `--only` | — | []string | all but modules | Export only these tables (repeatable: http, findings, scans, modules, oast, source-repos, scopes; aliases such as `http_record`, `finding`, `scan` accepted). Applies to every format, jsonl included |
+| `--exclude` | — | []string | — | Drop these tables (same names and aliases as `--only`; an unknown name is exit 2). The module registry is left out unless `--only` names `modules`, whatever `--exclude` says. `--format csv`/`sarif` with no findings left is exit 2 |
 | `--omit-response` | — | bool | `false` | Omit raw HTTP request/response bytes from output (keeps metadata, smaller files) |
 | `--search` | — | string | — | Fuzzy search filter across URLs, paths, hostnames, methods, content types, and sources |
 | `--severity` | — | string | — | Filter findings by severity (comma-separated) |
@@ -1373,6 +1413,10 @@ severity, confidence, scan_scope, tags, enabled}`, with `active_count` and
 |------|------|---------|-------------|
 | `--id` | bool | `false` | Match exact module ID instead of fuzzy |
 
+`disable` adds to `dynamic-assessment.enabled_modules.disabled_{active,passive}_modules`
+(the `[all]` allow-list stays); `enable` removes from it, and adds to an explicit
+allow-list. A term matching more than 5 modules needs `--force`.
+
 ### Examples
 
 ```bash
@@ -1381,9 +1425,9 @@ vigolium module ls xss                 # fuzzy filter
 vigolium module ls --type active
 vigolium module ls --list-enabled
 vigolium module ls -v                  # verbose with descriptions
-vigolium module enable xss             # enable all xss modules
-vigolium module disable sqli           # disable all sqli modules
-vigolium module enable active-xss-reflected --id  # exact ID
+vigolium module enable xss --force     # enable all xss modules (more than 5 match)
+vigolium module disable sqli --force   # disable all sqli modules
+vigolium module enable xss-light-url-params --id  # exact ID
 vigolium scan -M                       # shortcut to list modules
 ```
 
@@ -1471,7 +1515,7 @@ vigolium ext docs
 vigolium ext docs http             # filter API docs by namespace
 vigolium ext docs --example        # with code examples
 vigolium ext preset                # install all presets
-vigolium ext preset my-scanner     # install specific preset
+vigolium ext preset idor           # install the presets whose name contains "idor"
 vigolium ext eval 'vigolium.log.info("hello")'
 vigolium ext eval --ext-file script.js
 echo 'vigolium.utils.md5("hello")' | vigolium ext eval --stdin
@@ -1708,7 +1752,7 @@ Manage projects for multi-tenancy scan data scoping.
 | `project config` | — | Show the project's config overlay path (`-j`: `items:[{project_uuid, path, exists}]`) |
 | `project create <name>` | — | Create a new project (positional name; `--description` optional). `-j`: `items[0].uuid` is the new UUID |
 | `project list` | `ls` | List all projects |
-| `project use <uuid>` | — | Write the global `~/.vigolium/active-project` file. Takes a UUID, not a name. An unknown UUID exits 1 with `not_found` and creates nothing, unless `--create` (then `--name`/`--description` apply). Prints `export VIGOLIUM_PROJECT_UUID=…` only when stdout is not a terminal (for `eval`); never under `-j` |
+| `project use <project>` | — | Write the global `~/.vigolium/active-project` file. Takes a UUID, an exact name or a unique 8+ char UUID prefix. An unknown one exits 1 with `project_not_found` (hint: `project create <name>`) and creates nothing, unless `--create` (then `--name`/`--description` apply). Prints `export VIGOLIUM_PROJECT_UUID=…` only when stdout is not a terminal (for `eval`); never under `-j`. `--print-env` prints the export line and writes no file: it pins one shell |
 | `project delete <uuid>` | `rm`, `remove` | Delete a project and its data (`--keep-config` retains `~/.vigolium/projects/<uuid>`). An absent project is `changed:false`, not an error |
 
 ### Examples
@@ -1717,7 +1761,7 @@ Manage projects for multi-tenancy scan data scoping.
 vigolium project list
 vigolium project create my-project                 # positional name (no --name flag on create)
 vigolium project create my-project --description "Q4 engagement"
-eval "$(vigolium project use <project-uuid>)"   # takes a UUID; get it from `project list`
+eval "$(vigolium project use acme --print-env)"   # this shell only; writes no file
 vigolium project use <uuid> --create --name acme -j   # create-and-activate; never implicit
 vigolium project config
 vigolium project delete <project-uuid>             # aliases: rm, remove
@@ -1730,9 +1774,9 @@ carries `project_source` (`flag`/`env`/`active_file`/`default`), plus a
 
 All mutating commands here and in `db clean`/`db reset`, `module enable/disable`,
 `config set/clean`, `scope set`, `storage upload/rm/results`, `init` and
-`skills install` print one mutation document under `-j`:
+`skills install`/`uninstall` print one mutation document under `-j`:
 `{"kind":"mutation","changed":bool,"action":"…","items":[…]}` (`dry_run:true`
-for `db clean --dry-run`). `changed:false` with `action:"noop"` means nothing
+on any `--dry-run`). `changed:false` with `action:"noop"` means nothing
 was written.
 
 ---

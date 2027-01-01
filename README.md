@@ -7,11 +7,30 @@ command, construct correct flags, triage findings, and confirm them.
 
 ## Install
 
-The skill is embedded in the `vigolium` binary, so the installed copy always
-matches your CLI version. Prefer this over copying files by hand:
+Set up Claude Code and Codex, whichever are on the machine:
 
 ```bash
-vigolium skills install --agent claude --scope project   # --agent claude|codex|agents
+vigolium skills setup                     # or: setup claude, setup codex --scope project
+vigolium skills status                    # what is installed, and whether it is current
+vigolium skills show                      # the guide the skill gives agents
+vigolium skills remove                    # undo it
+```
+
+`setup` installs two things: a short `SKILL.md` that has the agent run `vigolium
+skills show`, and a session-start hook (`~/.claude/settings.json`,
+`~/.codex/hooks.json`) that runs `vigolium skills context` to tell the agent the
+current database, project, scope and running scans. Both read from the CLI, so
+updating vigolium updates them; `setup` again when `status` says `stale`. Your
+other settings are kept. Codex asks you to trust a new hook: open `/hooks` in it.
+
+### A full copy instead
+
+For another [agentskills.io](https://agentskills.io) agent, or to have every
+file on disk, copy the whole bundle. It is embedded in the binary, so the copy
+matches your CLI version when you install it:
+
+```bash
+vigolium skills install --agent agents --scope project   # --agent claude|codex|agents
 vigolium skills                                          # list bundled skills
 vigolium skills get vigolium-scanner --full              # print SKILL.md + every reference
 ```
@@ -62,9 +81,15 @@ vigolium-scanner --agent <name> --yes`, or clone
 vigolium-scanner/
 ├── SKILL.md                      # always loaded: contract, loop, router, rules
 └── references/                   # loaded on demand, one hop from SKILL.md
-    ├── agent-loop.md             # ★ driving vigolium from an agent: the -j envelope,
-    │                             #   --events stream, verify/mark/diff, exports, exit codes
-    ├── invariants.md             # cross-command rules -h won't tell you, by topic
+    ├── agent-loop.md             # ★ driving vigolium from an agent: start here (token
+    │                             #   discipline, gotchas, which loop-*.md has each step)
+    ├── loop-scan.md              # scope, host-list sweep, --dry-run plan, scan document, gates
+    ├── loop-watch.md             # --events stream, statuses, coverage, scan status/wait/stop
+    ├── loop-read.md              # finding/traffic triage, exports, --format fs trees
+    ├── loop-confirm.md           # verify, replay, mark, diff, bulk replay, fuzz
+    ├── loop-handoff.md           # Burp/Caido, curl, reports, agent-run documents
+    ├── invariants.md             # cross-command rules -h won't tell you, the -j envelope,
+    │                             #   error codes and exit codes
     ├── recipes.md                # multi-step workflows (plan → wait → new-since, …)
     ├── scanning.md               # scan, scan-url, scan-request, run, phases, strategies,
     │                             #   pace + per-phase dials, tool shims (ffuf/nuclei/…)
@@ -82,10 +107,11 @@ vigolium-scanner/
 
 `SKILL.md` is the only file always in context; it routes to at most one reference
 per task. If you are building an agent integration, start with
-`references/agent-loop.md` — it documents the `scope → plan → scan → watch →
-read → confirm → mark → diff → hand off` loop, the three output channels (`-j`
-document, bulk `jsonl`, live `--events` stream), the exit-code table, and the
-token-bounding flags.
+`references/agent-loop.md` — it maps the `scope → plan → scan → watch → read →
+confirm → mark → diff → hand off` loop onto one `loop-*.md` file per step and
+states the token-bounding flags; `references/invariants.md` holds the `-j`
+envelope, the `error.code` table and the exit codes. Without the skill on disk,
+`vigolium skills get vigolium-scanner --ref <file>` prints one reference.
 
 ## Maintaining
 
@@ -108,8 +134,8 @@ Everything else is hand-written prose. Two rules keep it useful:
 
 ## Docs
 
-- Install & usage guide: [`docs/agentic-scan/using-vigolium-in-agent.md`](../../docs/agentic-scan/using-vigolium-in-agent.md)
-- Driving vigolium from an agent: [`docs/coding-agent.md`](../../docs/coding-agent.md)
+- Install & usage guide: [`docs/agentic-scan/using-vigolium-in-agent.md`](https://github.com/vigolium/vigolium/blob/main/docs/agentic-scan/using-vigolium-in-agent.md)
+- Driving vigolium from an agent: [`docs/coding-agent.md`](https://github.com/vigolium/vigolium/blob/main/docs/coding-agent.md)
 - Full documentation: [docs.vigolium.com](https://docs.vigolium.com/)
 - Cheat sheet: [docs.vigolium.com/getting-started/cheat-sheet](https://docs.vigolium.com/getting-started/cheat-sheet)
 - Skills repository: [github.com/vigolium/skills](https://github.com/vigolium/skills)

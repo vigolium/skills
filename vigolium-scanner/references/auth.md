@@ -1,6 +1,17 @@
 # Session / Auth Configuration
 
-> **Related:** [scanning.md](scanning.md) for where `--auth-file` applies · [agent-modes.md](agent-modes.md) for agent-generated sessions
+> **Related:** [scanning.md](scanning.md) for where `--auth-file` applies · [agent-modes.md](agent-modes.md) for agent-generated sessions · [cookies.md](cookies.md) to borrow a session the local browser already holds
+
+## Before writing a login config
+
+If the operator's own browser is already signed in to the target, `vigolium kit
+cookies app.target.example --with-storage --as playwright -o state.json` takes
+that session (also a curl jar or a `Cookie:` header) with no credential, MFA
+prompt or flow to maintain — for your own tooling as well as vigolium's. Load
+the file; under a coding agent the values never reach the transcript. See
+[cookies.md](cookies.md). Prefer a scripted session config when the scan must
+**re-authenticate**: a borrowed cookie expires and cannot be renewed, while a
+`login:` block logs in again mid-scan.
 
 Session configuration enables authenticated scanning across all agent modes and standalone scans. Pipeline Phase 0 (source analysis) can auto-generate this configuration, or it can be provided manually via the repeatable `--auth-file` and `--auth` flags.
 
@@ -231,7 +242,17 @@ configurations to scans with `--auth-file`.
 `failed` and `host`. When a login failed the document also has `ok: false` and
 `error: {code: "login_failed", message, exit_code: 1}`. Human output goes to
 stderr under `-j`. An unknown field in the file is a warning for `auth load`
-and `--auth-file`.
+and `--auth-file`; anything `auth lint` calls an error makes `auth load` save
+nothing and exit 1 with `lint_failed` (`--force` saves anyway). Header values
+and tokens are printed as `<redacted>`.
+
+Sessions are stored per host key: the hostname, plus `:port` when the port is
+not the scheme's default (`--host 127.0.0.1:28942`, or the login URL's host).
+Scans of that host, `replay --auth-session` and `fuzz --auth-session` look the
+key up the same way, then fall back to the bare hostname. A scan with no
+`--auth`/`--auth-file` sends the sessions stored for its targets' hosts: the
+banner's `Session auth:` line and `plan.auth[]` (`source: "db"`) name them, and
+`--no-auth` scans without them.
 
 ### `auth lint`
 
