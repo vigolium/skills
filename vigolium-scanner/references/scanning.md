@@ -70,8 +70,7 @@ sidecars). Mutually exclusive with `--db`. Combine with `--format jsonl`,
 
 `-o` is **optional, not required**: without it the run warns that results will be
 discarded with the temp DB and continues. The warning is suppressed under
-`--silent`, `--split-by-host`, `-j`, and `--ci-output` — the last two stream
-every record to stdout as it is written, so nothing is actually lost.
+`--silent`, `--split-by-host` and `-j` (whose scan document carries the results).
 
 **A failed stateless run normally takes its findings with it.** `--keep-db-on-error`
 moves the working database to `~/.vigolium/recovered/` instead (mode `0600`),
@@ -122,15 +121,16 @@ to read as "what this target looks like".
 | `--auth-file` | []string | — | Path to auth file (YAML/JSON, single session or `sessions:` bundle), or bare name resolved against session_dir. Repeatable. |
 | `--auth` | []string | — | Inline session in `name:Header:value` format. Repeatable. |
 | `--oast-url` | string | — | Fixed out-of-band callback URL instead of interactsh. Put `{nonce}` in it (`https://{nonce}.cb.example.com` or `https://cb.example.com/{nonce}`) so each probe gets its own nonce; then `vigolium oast ingest <log> --format raw-log\|interactsh-json\|collaborator-json` turns the callbacks your endpoint logged into findings of the planting scan. Without `{nonce}` callbacks cannot be attributed (`oast.mode: fixed-uncorrelated`) |
-| `--max-findings-per-module` | int | `10` | Stop reporting after N findings **per module** (`0` = unlimited) |
+| `--max-findings-per-module` | int | `50` | Stop reporting after N distinct findings **per module** (`0` = unlimited) |
 | `--max-host-error` | int | `30` | Skip a host after this many consecutive errors |
 | `--no-clustering` | bool | `false` | Disable deduplication of identical concurrent HTTP requests |
 
 **`--max-findings-per-module` is a reporting cap that is on by default.** A module
-that fires on 400 URLs reports 10 - which is what you want during triage, and is
+that fires on 400 URLs reports 50 - which is what you want during triage, and is
 *not* what you want when you are measuring coverage or exporting a full corpus.
-If a finding count looks suspiciously round, check this before concluding the
-module stopped finding things: `--max-findings-per-module 0` lifts it.
+Drops are reported: `findings_capped` (per module) on `scan.finished` and the
+phase outcome, plus the `findings_per_module` limit. `--max-findings-per-module 0`
+lifts it.
 
 `--max-host-error 30` is why a host that goes down mid-scan does not burn the
 rest of the budget. Lower it for a wide `-T` sweep where a dead host should be
@@ -153,9 +153,12 @@ IP targets always match exactly, whatever the mode.
 **This is not only a filter on new traffic - it decides which *stored* records a
 scan picks up.** Every assessment phase resolves its work set from the database:
 distinct origins in the project, minus those the scope matcher rejects, minus
-those whose (scheme, port) does not match a target's. There is no "this scan
-only" filter, because `http_records` carries no scan id. So on a database that
-already holds traffic from earlier scans:
+those whose (scheme, port) does not match a target's. `scan-url`,
+`scan-request` and `run <phase> -t` test only their input (and what the run
+finds from it) unless `--include-stored`; `scan -t` names an origin, so on a
+database that already holds traffic from earlier scans it tests those records
+too (the banner and `plan.targets.stored_records`/`db_records_in_scope` say how
+many), unless `--input-only`:
 
 ```bash
 # Target is ONE host, but at the default balanced mode this also (re)scans every
@@ -172,6 +175,7 @@ Pick deliberately:
 
 | Want | Use |
 |------|-----|
+| Only the input and what this run finds from it | `scan --input-only` (the default on `scan-url`, `scan-request`, `run -t`) |
 | Exactly the host named, but keep its stored history | `--scope-origin strict` |
 | Nothing pre-existing at all | `-S/--stateless` (throwaway DB) |
 | Keep state, but separate from other work | `--db <file>` or a distinct `--project` |
@@ -188,12 +192,14 @@ jsonl`, `vigolium export`, and the REST scan endpoints.
 | `--parallel` | `-P` | int | `1` | Scan up to N targets concurrently as isolated child processes (requires `-S -T --split-by-host`, OR `--db-isolate -T`: one shape or the other, never both) |
 | `--db-isolate` | — | bool | `false` | Scan into a private temp DB, then merge into `--db` at the end (SQLite only; ignored with a warning under `--stateless`, which keeps no database to merge) |
 | `--resume` | — | bool | `false` | Resume a prior `-S -T --split-by-host -P` run from its `<output>.progress.json` manifest |
+| `--resume-scan` | — | string | — | Continue one curtailed scan by UUID on its own row, cursor and coverage ledger. Checked before anything is sent: `scan_not_found`, `scan_running` (its process is still writing it), or `resume_mismatch` when the targets, scope rules or built-in modules differ from the stored run's (`--force` resumes anyway). Pass the original targets and flags |
 | `--follow-subdomains` | — | bool | `false` | Pull in-scope subdomains found in responses into the scan (auto-on at `--intensity deep`) |
 | `--module-id` | — | []string | — | Run exactly these module IDs (exact match against **both** active + passive registries; unlike `-m`, also selects passive) — **scan/scan-url/scan-request only, not `run`** |
 | `--passive-only` | — | bool | `false` | Run only passive modules (no active scan traffic) — **scan/scan-url/scan-request only, not `run`** |
 | `--print-finding` / `--print-traffic` / `--print-traffic-tree` | — | bool | `false` | After the scan, print findings / raw traffic / traffic tree to stdout (pairs with `-S`/`--silent`) |
 | `--report-url` | — | string | — | URL for the "Raw Report URL" button in HTML reports |
 | `--no-waf-pacing` | — | bool | `false` | Disable proactive CDN/WAF-edge pacing |
+| `--tls-impersonate` | — | string | `off` | TLS ClientHello sent to targets: `off` (Go's crypto/tls), `chrome` (Chrome JA3/JA4 via utls; JA4's ALPN reads `h1` since the scan speaks HTTP/1.1), `random` (randomized per connection). For an edge that blocks on the TLS fingerprint; a host refusing the hello falls back to the stock handshake. Not applied through `--proxy`, nor to discovery/fuzz transports |
 | `--no-tech-filter` | — | bool | `false` | Disable tech-stack fingerprint gating of modules |
 
 ### Content Discovery flags (scan & run)
@@ -223,16 +229,21 @@ is rate-limited, metered, or behind a WAF you do not want to trip.
 |------|------|---------|-------------|
 | `--probe` | bool | `false` | Enable the host-sweep phase (same as `vigolium run probe`) |
 | `--tls-probe` | bool | `false` | Handshake each HTTPS target; record negotiated version/cipher and the leaf certificate per host:port (read back with `vigolium hosts -j`, and as `tls` on `traffic -j` rows) |
+| `--favicon` | bool | `false` | After the sweep, one icon read per answering origin (the page's `<link rel="icon">`, else `/favicon.ico`; not followed, not stored as a record), hashed like `fingerprint` does. Stored per host:port: `favicon_mmh3` and `favicon` in `vigolium hosts -j`, and `favicon` `{url, mmh3, md5, sha256, size}` on every `traffic -j` row and jsonl `http_record` line of the host. A redirecting target stores the icon of the origin it lands on |
+| `--ports` | string | — | Ports to ask on every target host: a list of ports and ranges, each with an optional scheme (`80,443,8000-8010,https:8443`), or `web` for 80, 443 and 13 common alternate web ports. One TCP connect per address and port, at most 24 pending; one request per open port. A target typed with a scheme or port is kept as typed beside them. A host that serves one page on every port keeps only 80/443 |
+| `--both-schemes` | bool | `false` (`true` under `run probe`) | A target typed without a scheme is asked over http first; this also asks https on the hosts whose http page did not lead there. Costs one connect per such host and one request where 443 listens |
+| `--probe-names` | bool | `false` | After the sweep, probe once the in-scope hostnames its certificates (SANs) and Content-Security-Policies name: at most 500, wildcards skipped, https first. Names scope refuses are counted, never contacted. Implies `--tls-probe` |
+| `--deep-top` | int | `0` | After the sweep, run the `fingerprint` reads on the N origins with the highest `surface_score`, skipping block pages and pages already chosen. Depth from `--fingerprint-depth` |
 | `--depth` | string | auto | `fingerprint` only: `light` (~9 reads/origin), `standard` (~60), `full` (adds sensitive paths, OPTIONS on answered paths, source maps). Default standard, light past 50 targets |
-| `--redirect-mode` | string | `any` | `off` \| `same-host` \| `same-apex` \| `any`. `same-apex` follows within the registrable domain (`www.example.com` → `example.com` yes, `example.com` → `tracker.example.net` no). Applies to **every** phase, not just probe |
+| `--redirect-mode` | string | `in-scope` | `off` \| `same-host` \| `same-apex` \| `in-scope` \| `any`. `in-scope` follows only to hosts the scan scope admits; a hop to another host never carries session or credential headers. A non-credential `-H` header (a program's `X-Bug-Bounty` identification) follows a hop the scope admits; `-H` credentials (`Authorization`, `Cookie`, `X-API-Key`, `*-token`) stay with their origin. `same-apex` follows within the registrable domain (`www.example.com` → `example.com` yes, `example.com` → `tracker.example.net` no). Applies to **every** phase, not just probe |
 | `--record-redirect-chain` | bool | `false` | Each followed hop becomes its own `http_records` row, chained by `parent_uuid`. Read by the probe phase |
 | `--no-response` | bool | `false` | Drop raw request/response bytes from output, keep every derived field (alias of `--omit-response`) |
 
 A **probe-only** run (`run probe`, `scan --only probe`) flips its own defaults:
 `--record-redirect-chain` on, `--redirect-mode same-apex`, the many-hosts
 connection profile, and proactive WAF-edge pacing **off**. Each yields to an
-explicit flag. `--tls-probe` / `--record-redirect-chain` on a run without the
-probe phase warn that they are inert rather than doing nothing silently.
+explicit flag. `--both-schemes` is on too. Any of the probe-phase flags on a run
+without the probe phase warn that they are inert rather than doing nothing silently.
 
 ### Browser Spidering flags (scan & run)
 
@@ -249,6 +260,8 @@ probe phase warn that they are inert rather than doing nothing silently.
 | `--require-auth` | — | bool | `false` | Fail a target's spidering instead of crawling anonymously when configured authentication (session cookies/auth headers) cannot be applied to the browser (sets spidering.require_auth) |
 | `--headed` | — | bool | `false` | Show the browser window during spidering (sugar for `--headless=false`; wins when both are set) |
 | `--no-carry-browser-session` | — | bool | `false` | Do not carry the spidering browser's cleared session (cookies + UA) into discovery/scanning (on by default when `--spider` runs; scoped to the same host, respects `-H`) |
+
+**Destructive-click guard.** The crawl never clicks logout, delete, remove, deactivate, unsubscribe, close-account or commit controls (pay, place order, buy now, purchase, confirm payment, transfer funds, send money, invite, approve, publish; a cart or checkout page is still crawled). `spidering.interaction.deny_click_pattern` replaces that pattern (`""` = off). To add rules of engagement without dropping it, set the widen-only `spidering.deny_click_extra` (regexes, ORed in, also applied to POST forms and primed URLs; an invalid one is `config_invalid`) and `spidering.exclude_selectors_extra` (CSS selectors). What the guard refused is `skipped_controls {count, sample[]}` on the `-j` document and `scan.finished`.
 
 ### External Harvest flags (scan & run)
 
@@ -290,7 +303,7 @@ vigolium scan -t https://example.com --only ext --ext ./custom-check.js
 vigolium scan -t https://example.com --skip discovery,spidering
 
 # Specific modules
-vigolium scan -t https://example.com -m xss-reflected,sqli-error
+vigolium scan -t https://example.com -m xss-light,sqli-error
 
 # Custom scanning profile
 vigolium scan -t https://example.com --scanning-profile aggressive
@@ -427,7 +440,7 @@ vigolium scan-url https://example.com/login \
 vigolium scan-url https://example.com --discover
 
 # Specific modules, no passive
-vigolium scan-url https://example.com/api -m xss-reflected --no-passive
+vigolium scan-url https://example.com/api -m xss-light --no-passive
 
 # Authenticated, quick intensity, capped at 10 minutes
 vigolium scan-url https://example.com/api/me --auth-file admin.yaml --intensity quick --scanning-max-duration 10m
@@ -509,7 +522,10 @@ Run a single scan phase directly. Equivalent to `vigolium scan --only <phase>`.
 Phase names and aliases come from the binary, not from this file:
 `vigolium strategy -j` lists every phase in `phases[]` with `canonical`,
 `aliases`, `skippable` and `only_accepted` (`internal` phases such as
-`param-mining` or `targeted-respider` can be skipped but not run alone).
+`param-mining` can be skipped but not run alone). `targeted-respider` is
+accepted by `--only` beside spidering and discovery:
+`--only discovery,spidering,targeted-respider` re-crawls the SPA routes
+discovery found and stores the records with no assessment.
 `vigolium run -h` and the `--only`/`--skip` help list the same names.
 
 The one alias with a catch: `audit` means `dynamic-assessment` on `--only` and
@@ -523,7 +539,7 @@ The `run` command accepts the same flag groups as `scan` (Spidering, Discovery, 
 
 ```bash
 vigolium run probe -T hosts.txt --format jsonl --no-response        # host sweep, httpx-style
-vigolium run probe -T hosts.txt --format jsonl --tls-probe -c 50    # + TLS certificates
+vigolium run probe -T hosts.txt --ports web --tls-probe --deep-top 20    # + alternate ports, certificates, a closer look at the best 20
 vigolium run discover -t https://example.com
 vigolium run spidering -t https://example.com
 vigolium run dast -t https://example.com
@@ -561,6 +577,12 @@ full` — sensitive-file paths, OPTIONS on every path that answered, and source 
 - A path counts as reachable only when it does not look like the origin's
   not-found answer, so a host that serves 200 for everything does not "have"
   `/actuator` and `/wp-login.php`.
+- A read that fails in transport is retried once after a short backoff at low
+  concurrency. Reads still unanswered are listed in `fingerprint.errors[]`
+  (`path`, `kind`: `network` | `budget` | `scope` | `blocked` | `cancelled` |
+  `skipped`, `error`; plus `method`, `probe`, and `host` for a vhost read) and
+  counted in `probe_errors`. A listed path was **not read** — do not treat it as
+  absent.
 
 `-j` is the scan document with the fingerprinted origins as `items` (the `hosts`
 view: `title`, `server`, `status_code`, `technology`, `favicon_mmh3`,
@@ -575,7 +597,8 @@ vigolium hosts --soft-404 -j --fields hostname,port,not_found
 
 The stored baseline then answers "is this record the not-found page?" for any
 later record from that origin: `vigolium traffic -j --fields url,matches_not_found`,
-or drop them with `--exclude-not-found`.
+or drop them with `--exclude-not-found`. For responses vigolium did not record,
+pipe them to `vigolium match-not-found -j` (see `data.md`).
 
 ## dns
 
@@ -690,9 +713,9 @@ start filtering.
 
 ### CI Output
 
-- `--ci-output-format` enables CI-friendly output: JSONL findings only, no color, no banners
-- Equivalent to combining `--format jsonl --silent`
-- Useful for CI/CD pipelines that parse JSON output
+- `--ci-output-format` was removed (exit 2): use `-j` for one scan document, or `--format jsonl -o <file>`
+- `--silent` prints one plain line per finding on stdout and nothing else
+- `-o` with no `--format` infers it from the extension (`.jsonl`, `.html`, `.sarif`, `.junit.xml`, …); `-j -o doc.json` writes the document to the file and a receipt to stdout
 
 ### Valid `--only` Phases
 
@@ -760,7 +783,7 @@ Postman: `-t` fills `{{baseUrl}}` / `{{url}}` and `--spec-var` fills other
 | JUnit | `--format junit -o f.junit.xml` | suite per module, failure per finding at/above `--fail-on` (default `low`) |
 | GitHub annotations | `--format github` | `::error`/`::warning`/`::notice` on stdout (or `-o FILE`); not with `-j`; appends to `$GITHUB_STEP_SUMMARY` |
 | SQLite | `--format sqlite -S -o run.sqlite` | standalone per-run DB via `VACUUM INTO`; requires `-S` + `-o`; aliases `sqlite3`, `db` |
-| Filesystem tree | `--format fs -o run` | browsable `run-traffic/` + `run-findings/`; see [agent-loop.md](agent-loop.md) |
+| Filesystem tree | `--format fs -o run` | browsable `run-traffic/` + `run-findings/`; see [loop-read.md](loop-read.md#filesystem-tree-output) |
 
 Combine with commas: `--format jsonl,html -o report.html`.
 
@@ -799,24 +822,29 @@ own command line and routes it:
 
 ```bash
 $ vigolium ffuf -u https://target.example/FUZZ -w words.txt
+◆ routed to: vigolium fuzz https://target.example/FUZZ -w words.txt
+$ vigolium ffuf -u https://target.example/FUZZ -w words.txt -recursion
 ◆ routed to: vigolium run discovery -t https://target.example --discovery-wordlist words.txt
 ```
 
 | Instead of | Shim | Native |
 |---|---|---|
-| `ffuf` / `feroxbuster` | `vigolium ffuf …` | `run discovery --discovery-wordlist` (FUZZ as the last path segment), else `fuzz <url-with-FUZZ> -w <list>` with matchers mapped |
+| `ffuf` / `feroxbuster` | `vigolium ffuf …` | `fuzz <url-with-FUZZ> -w <list>` with matchers mapped; `run discovery --discovery-wordlist` only with `-recursion` (FUZZ as the last path segment) or no `-w` |
 | `nuclei` | `vigolium nuclei …` | `run known-issue-scan -t <url>` |
 | `katana` / `gospider` | `vigolium katana …` | `run spidering -t <url>` |
 | `gau` / `waybackurls` | `vigolium gau <domain>` | `run external-harvest -t <url>` (into the DB), or `kit harvest <domain>` (stdout, no DB) |
 | `arjun` | `vigolium arjun -u <url>` | `fuzz --fuzz new-param -w params --anomaly <url>`, or `kit param-mine -t <url>` (batched) |
 | `httpx` | none | `run probe -T hosts.txt --format jsonl` (aliases: `run httpx`/`alive`/`sweep`) |
-| `subfinder` / `amass` | none | **not covered**: pass a host list with `-T` |
+| `subfinder` / `amass` | none | `recon subs <domain>` (stdout, no DB); feed the list back with `-T` |
+| `uncover` | none | `recon search <query>` (stdout, no DB) |
+| `metabigor` / `whois` / crt.sh | none | `recon asn`, `recon related`, `recon ports`, … ([recon.md](recon.md)) |
 
 How each shim routes its argv:
 
 | Shim | Routes to |
 |---|---|
-| `vigolium ffuf -u <url>/FUZZ -w <list>` (FUZZ is the whole last path segment, no matchers) | `run discovery --discovery-wordlist` |
+| `vigolium ffuf -u <url>/FUZZ -w <list> -recursion` (FUZZ is the whole last path segment, no matchers), or no `-w` | `run discovery --discovery-wordlist` |
+| `vigolium ffuf -u <url>/FUZZ -w <list>` (no `-recursion`) | `fuzz <url>/FUZZ -w <list>`: each word once, like ffuf |
 | `vigolium ffuf -u <url>/api/FUZZ.php …`, FUZZ in a query/`-H`/`-d`, or any `-mc/-ms/-mw/-ml/-mr/-fc/-fs/-fw/-fl/-fr` | `fuzz <url> -w <list>` (FUZZ kept, matchers mapped) |
 | `vigolium nuclei -u <url> -severity high -tags cve` | `run known-issue-scan --known-issue-scan-*` |
 | `vigolium katana -u <url>` | `run spidering` |
@@ -914,8 +942,8 @@ wordlist: `vigolium run discovery --discovery-wordlist words.txt -t <url>`
 (`--discovery-extensions php,bak` and `--discovery-max-depth N` are ffuf's `-e`
 and `-recursion-depth`).
 
-Or just type ffuf's own argv — `vigolium ffuf -u https://t/FUZZ -w words.txt`
-translates to exactly that and prints what it ran (see "Tool shims" below).
+Or just type ffuf's own argv — `vigolium ffuf -u https://t/FUZZ -w words.txt -recursion`
+translates to exactly that (without `-recursion` it is a `fuzz` run of the list) and prints what it ran (see "Tool shims" below).
 
 ### katana / gospider / hakrawler -> spidering
 
@@ -934,7 +962,8 @@ vigolium run external-harvest -t https://target.example   # into the scan DB
 ```
 
 Sources: Wayback, Common Crawl, AlienVault OTX, Arquivo by default; urlscan and
-VirusTotal join when their keys are set under `external_harvester`.
+VirusTotal join when their keys are set under `external_harvester`. `recon urls`
+adds GhostArchive, keyless urlscan and subfinder's keys, and `--full` lifts the caps.
 
 ### httpx -> `run probe`
 
@@ -958,7 +987,7 @@ scan document instead, without the per-record DNS/TLS fields.) Each line is
  "ip":"104.16.123.96","a":["104.16.123.96","104.16.124.96"],
  "aaaa":["2606:4700::6810:7b60"],"cname":["origin.example.net"],
  "response_title":"Example","response_content_type":"text/html",
- "response_words":118,"surface_score":43,"technology":["cloudflare","nextjs"],
+ "response_words":118,"surface_score":61,"surface_reasons":["admin-console","login","answers"],"technology":["cloudflare","nextjs"],
  "source":"probe",
  "tls":{"tls_version":"tls13","cipher":"TLS_AES_128_GCM_SHA256",
         "subject_cn":"www.example.com","subject_an":["www.example.com"],
@@ -966,22 +995,22 @@ scan document instead, without the per-record DNS/TLS fields.) Each line is
         "fingerprint_hash":{"sha256":"cf80…"},"self_signed":false}}
 ```
 
-Field names match httpx's (`a`/`aaaa`/`cname`/`tls`), so a consumer written
-against that output reads these unmodified.
+Field names match httpx's (`a`/`aaaa`/`cname`/`cdn_name`/`cdn_type`/`tls`/`http2`/`csp`). `cdn_name`/`cdn_type` (`cdn`, `waf`, or `cloud` for plain hosting) come from the addresses and CNAMEs, `csp` from the policy, `http2` from the `--tls-probe` handshake; none costs a request. `traffic -j --fields url,hash,response_lines` adds httpx's `hash` (`body_md5`, `body_sha256`) and the line count; `response_hash` covers the headers too, `Date` included.
 
 | Flag | Effect |
 |---|---|
 | `--format jsonl` | JSONL on stdout (human progress stays on stderr) |
 | `--no-response` | Drop raw request/response bytes; keep every derived field (alias of `--omit-response`) |
-| `--tls-probe` | Handshake each HTTPS target; record version/cipher + leaf certificate per host:port |
-| `--redirect-mode` | `off` \| `same-host` \| `same-apex` \| `any` — probe defaults to `same-apex` |
+| `--tls-probe` | Record TLS version/cipher + leaf certificate per HTTPS host:port, redirect hops included, read off the request's own handshake |
+| `--ports`, `--both-schemes`, `--http2`, `--probe-names`, `--deep-top N` | httpx `-p`, `-no-fallback`, `-http2`, `-tls-probe -csp-probe`, and fingerprint reads on the best N; see [the flag table](#probe--host-sweep-flags-scan--run) |
+| `--redirect-mode` | `off` \| `same-host` \| `same-apex` \| `in-scope` \| `any` — default `in-scope`; probe defaults to `same-apex` |
 | `--record-redirect-chain` | Each followed hop becomes its own record, chained by `parent_uuid` (on by default here) |
-| `-c/--concurrency` | Request workers; DNS prefetch runs at `min(c*4, 128)` |
+| `-c/--concurrency` | Request workers. Default here 512 (100 behind a proxy), unless `-c`, a config or a profile sets another number |
 | `-S/--stateless` | Throwaway DB; combine with `--format sqlite -o <base>` to keep it |
 | `--export-only` | Record types in the JSONL envelope (`http`, `findings`, …); probe-only runs default to `http` |
 
 **Probe-only defaults.** A standalone probe run (`run probe`, `scan --only
-probe`, REST `{"only":"probe"}`) turns on: `--record-redirect-chain`,
+probe`, REST `{"only":"probe"}`) turns on: `--record-redirect-chain`, `--both-schemes`,
 `--redirect-mode same-apex`, the many-hosts connection profile (keep-alives off,
 short header timeout), and **proactive WAF-edge pacing off** — one request per
 host has no burst to pre-empt, and the pacing notice is noise across thousands of
@@ -993,27 +1022,27 @@ explicit flag (`--no-waf-pacing=false` re-enables pacing, `--export-only
 http,findings` restores the findings). These defaults do NOT apply when the probe
 rides along inside a wider scan.
 
-**Two columns, no findings.** A sweep's output is record metadata, not findings,
-so a "0 findings" summary is expected. `surface_score` is 0-100: the percentage
-of the attack-surface signals present on that exchange (input surface,
-method, session and login surface, non-standard port, response shape, and origin
-posture — dynamic vs edge-cached, permissive CORS, leaked internals, API
-markers). `technology` carries the host's detected stack, written once every
-fingerprint module has settled.
+**Dead, slow and blocked hosts.** A TCP connect gets 3s and at most 24 wait for an answer at once, whatever `-c` says: more exhausts a NAT and makes live hosts look dead. A host whose connect timed out or whose connection failed is asked again after all the others, with the full connect timeout. A response has the whole `--timeout`, so lower that (`--timeout 5s`) to finish sooner on a list of silent hosts, at the cost of slower ones. A host whose WAF refused the request counts as answered: its record carries the remark `blocked:<reason>` and the summary says how many there were. When no target answers at all, the run exits 1 with `error.code: no_targets_reachable`. Bodies are read up to 4 MiB.
 
-**Stored per host, not per record.** `a`/`aaaa`/`cname`/`tls` describe the host,
-so they are kept once per host:port and run (`host_observations`), not copied onto
-every record; the record keeps a single `ip` column. `traffic -j` merges them back
-onto each row, and `vigolium hosts -j` reads them without a record (`--sans` prints
-the certificate names, a ready `-T` list). `surface_score`, `technology`,
-`response_time_ms` and `parent_uuid` are record columns.
+**Two columns, no findings.** A sweep's output is record metadata, not findings,
+so a "0 findings" summary is expected. `surface_score` is 0-100, a weighted sum of what
+the exchange shows; `surface_reasons` names what earned it. 50 and up: an open admin tool,
+debug page, leaked file, diagnostics, API docs, a VPN or admin login. 25-49: a login, upload
+form, 401, device panel. Under 10: a WAF block, parked domain, default page, maintenance, 404.
+Request input adds 30. `technology` carries the host's detected stack.
+
+**Stored per host, not per record.** The DNS, CDN, TLS and CSP fields describe the host, so they are kept once per host:port and run (`host_observations`), not copied onto every record; the record keeps a single `ip` column. `traffic -j` merges them back onto each row, and `vigolium hosts -j` reads them without a record (`--sans` prints the certificate names, a ready `-T` list). `surface_score`, `surface_reasons`, `technology`, `response_time_ms` and `parent_uuid` are record columns.
 
 Rank a finished sweep:
 
 ```bash
-vigolium traffic --source probe --sort surface_score -n 50
-vigolium traffic --source probe -j --fields url,status_code,surface_score,ip
+vigolium traffic --source probe --sort surface_score --unique -n 50
+vigolium traffic --source probe --sort surface_score --unique -j \
+  --fields url,status_code,surface_score,surface_reasons,similar_count
 ```
+
+`--unique` lists one row per page: 500 hosts serving one login page are one row with
+`similar_count: 500`. Hostnames, tokens, nonces and dates do not split a group; a different status, title or markup does. Records stored by v0.6.1 and older never group.
 
 ### curl -I / favicon hashing / OPTIONS / Host-header curls -> `fingerprint`
 
@@ -1040,7 +1069,7 @@ vigolium dig +short MX example.com @1.1.1.1      # → vigolium dns example.com 
 vigolium dns -T hosts.txt --type a,cname,txt -j
 ```
 
-Resolution only: `dig AXFR` and reverse lookups are refused.
+Resolution only: `dig AXFR`, reverse lookups (`dig -x`, `host <IP>`) and record types `vigolium dns` does not resolve (`dig name SRV`, `PTR`, …) are refused rather than turned into an A lookup.
 
 ### openssl s_client -> `hosts`
 

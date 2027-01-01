@@ -10,12 +10,15 @@ files/stdin, honours `-j/--json` for machine output, and gates via exit codes.
 ## Table of Contents
 
 - [Mental model](#mental-model)
+- [cookies](#cookies)
 - [secret-scan](#secret-scan)
 - [js-beautify](#js-beautify)
 - [oast (new / poll)](#oast-new--poll)
 - [harvest](#harvest)
 - [param-mine](#param-mine)
 - [jwt-crack](#jwt-crack)
+- [viewstate-crack](#viewstate-crack)
+- [unlock-walk](#unlock-walk)
 - [wordlist](#wordlist)
 - [payload](#payload)
 - [tmp-clean](#tmp-clean)
@@ -32,7 +35,7 @@ and takes `-j/--json` for one envelope document on stdout (human notes go
 to stderr, so a pipe stays clean).
 
 Under `-j` every kit command prints the standard envelope (`schema_version`,
-`command`, `kind`, `ok`, `total`, `items`, …; see `agent-loop.md`). The rows
+`command`, `kind`, `ok`, `total`, `items`, …; see `invariants.md`). The rows
 are always in `items`; every other field the command reports (`count`,
 `files_scanned`, `server`, …) stays at the top level under its old name. A
 single-object result (`js-beautify`, `jwt-crack`, `tmp-clean`) is
@@ -42,15 +45,25 @@ the top level, for one release.
 
 | I need to… | Use |
 |---|---|
+| Reuse a login the operator's browser already holds (cookies + localStorage) | `vigolium kit cookies <domain…>` |
 | Scan files/dirs/stdin for leaked credentials | `vigolium kit secret-scan <files\|dirs\|->` |
 | Unminify / unpack a JS bundle | `vigolium kit js-beautify <file\|url\|->` |
 | Mint OOB callback URLs and drain hits | `vigolium kit oast new` → `vigolium kit oast poll` |
 | Collect known URLs for a domain | `vigolium kit harvest <domain…>` |
 | Find hidden parameters an endpoint accepts | `vigolium kit param-mine -t <url>` |
 | Recover a JWT's HMAC secret | `vigolium kit jwt-crack <token>` |
+| Check an ASP.NET ViewState MAC against published machineKeys | `vigolium kit viewstate-crack -g <generator> <viewstate>` |
+| Render an SPA's client-gated views on forged client state | `vigolium kit unlock-walk --profile <file>` |
 | List / print the built-in wordlists | `vigolium kit wordlist [name]` |
 | Emit built-in payloads by class | `vigolium kit payload --class <c>` |
 | Remove leftover vigolium temp scratch | `vigolium kit tmp-clean` |
+
+---
+
+## cookies
+
+Reading the local browser's own session — cookies, local and session storage,
+or a scoped profile clone — has its own reference: **[cookies.md](cookies.md)**.
 
 ---
 
@@ -126,7 +139,7 @@ Every fact item carries flattened provenance: `id?`, `confidence`, `extractor`,
 | Kind | Item fields (besides provenance) |
 |------|-------------------------------|
 | `endpoints` | `url, method, params, body, headers, cookies` (legacy flat strings) plus typed `client?, query?[{name,value,static}], header_fields?[{name,value,static,sensitive?}], body_template?{kind,value,static,content_type?}, auth?{kind,header?,query?,scheme?,source,source_kind}` |
-| `routes` | `path, full_path?, type, guards?, lazy_asset?, parent_id?` (`parent_id` is another route's `id`) |
+| `routes` | `path, full_path?, type, guards?, lazy_asset?, parent_id?, meta?, loader?` (`parent_id` is another route's `id`; `guards` names every gate — `canActivate`, `canActivateChild`, `canMatch`, `canLoad`, `beforeEnter` — as an identifier, a call such as `hasRole("admin")` or `inject(AuthService).isLoggedIn()`, or `<inline>`; `meta` is the route record's literal Vue `meta` / Angular `data` object, e.g. `{requiresAuth: true, roles: ["admin"]}`, with a runtime-computed value as `null`; `loader` names a React Router data route's loader) |
 | `assets` | `url, type, loader?, eager, inline?, parent_source_url?` |
 | `graphql` | `operation_type, operation_name?, endpoint?, transport?, persisted_query_hash?, variables?[{name,type?,required?}], document?` |
 | `realtime` | `protocol` (`websocket`\|`sse`), `url, library?, subprotocols?, event_names?, with_credentials?` |
@@ -217,11 +230,11 @@ vigolium kit harvest --source wayback,commoncrawl target.example
 Plain mode streams deduped URLs one per line; `-j` yields the envelope with
 `items` = the URLs (sorted) and top-level `domains`, `sources`, `count`,
 `stats` (`raw`, `kept`, and why the rest were dropped: `invalid`, `static`,
-`duplicate`, `over_shape`, `over_domain_cap`; `source_errors`) and `limits`
+`duplicate`, `over_shape`, `over_domain_cap`), `source_errors` and `limits`
 (limit codes the run hit, such as `cdx_max_rows`; non-empty means the archive
 held more than was read). stdin is read with the shared bounded reader, so a
 producer that never closes it fails at `--input-read-timeout` instead of
-hanging. Same source set and shaping as the scan's
+hanging. More sources: [recon.md](recon.md). Source set and shaping of the scan's
 `external-harvest` phase: URLs come back normalized (tracking params, fragments
 and static assets dropped; `.js`/`.map` kept) and sampled to
 `external_harvester.per_shape` URLs per path shape and `max_urls` per domain.
@@ -242,13 +255,15 @@ vigolium kit param-mine -t https://target.example/login -X POST -d 'user=a' -j
 vigolium kit param-mine -t https://target.example/api -X POST \
     -H 'Content-Type: application/json' -d '{"id":1}'
 vigolium kit param-mine -t https://target.example/ -w names.txt --max-requests 200
+vigolium kit param-mine -t https://target.example/admin --location header -j
+vigolium kit param-mine -t https://target.example/admin --location cookie -H 'Cookie: session=abc' -j
 ```
 
 | Flag | Default | Effect |
 |------|---------|--------|
 | `-t/--target` | — | endpoint URL (or the positional argument) |
 | `-X/--method`, `-d/--data`, `-H/--header` | `GET` | the base request; names are added to it |
-| `--location` | `auto` | `query`, `form`, `json`; auto = query for GET/HEAD/DELETE, else the body's encoding |
+| `--location` | `auto` | `query`, `form`, `json`, `header`, `cookie`; auto = query for GET/HEAD/DELETE, else the body's encoding. `header` mines request header names (built-in list `kit wordlist headers`; framing, routing and session headers never mined); `cookie` mines cookie names, each joined to the request's `Cookie` header beside the cookies it already sends (a session cookie is never replaced; the whole header stays under 6 KiB). Neither is ever chosen by `auto` |
 | `-w/--wordlist` | — | names file(s) tried before the built-in list (`kit wordlist params`, ~1.8k); `--no-builtin` drops it |
 | `--max-requests` | `60` | per-run budget, baselines and confirmations included |
 | `--rate-limit` / `--timeout` | `20` rps / `15s` | pacing; the global `--proxy` applies |
@@ -285,6 +300,110 @@ vigolium kit jwt-crack -j --fail-on-crack eyJ...
 
 JSON: envelope with `items:[{alg, cracked, secret, matched_alg, candidates_tried, wordlist, header, payload}]`.
 The recovered secret is printed in full (that is the point).
+
+## viewstate-crack
+
+Recompute an ASP.NET `__VIEWSTATE` MAC, offline, under every published
+machineKey validation key (embedded `aspnet.machinekeys.list`, plus any
+`--validation-key`) with each legacy validation algorithm (SHA1 — also what AES
+and 3DES validation use — and HMACSHA256/384/512). `-g` is the page's
+`__VIEWSTATEGENERATOR`, the modifier the MAC covers. The passive
+`aspnet-viewstate-detect` module runs the same check on every page it sees.
+
+```bash
+vigolium kit viewstate-crack -g CA0B0334 /wEPDwUKLTEyMzQ1Njc4...
+echo "$VS" | vigolium kit viewstate-crack -g CA0B0334 -
+vigolium kit viewstate-crack -g CA0B0334 --validation-key D61B3C89... -j --fail-on-crack /wEPDwUK...
+```
+
+| Flag | Effect |
+|------|--------|
+| `-g/--generator` | the page's `__VIEWSTATEGENERATOR` (eight hex digits); required |
+| `--validation-key` | extra validationKey to try, as hex (repeatable) |
+| `--fail-on-crack` | exit **3** when a key reproduces the MAC |
+
+JSON: envelope with `items:[{cracked, serialized, generator, algorithm?, validation_key?, key_source?, keys_tried, mac_mode}]`.
+Only the legacy (pre-4.5) MAC is checked (`mac_mode: "legacy"`): a 4.5+
+purpose-based MAC, MD5 validation, a page with a `ViewStateUserKey` and an
+encrypted ViewState (`serialized: false`) are not, so `cracked: false` never
+proves the key is private.
+
+## unlock-walk
+
+Open a single-page app in a headless browser with **forged client state** and
+visit its routes, so views a client-side gate hides from an anonymous visitor
+render and send their real API calls. You decide how the gate works (read the
+bundle: `kit js-beautify`, the route table, the guards) and write the profile;
+the walk only applies it. Unlike most kit tools it **sends requests to the
+target and stores what it sees**.
+
+```bash
+vigolium kit unlock-walk --profile unlock.json -j
+vigolium kit unlock-walk --profile unlock.json --origin https://app.target.example -j
+```
+
+```json
+{"origin": "https://app.target.example",
+ "localStorage": {"token": "x"}, "sessionStorage": {}, "cookies": [{"name": "s", "value": "1"}],
+ "stubs": [{"method": "GET", "path": "/api/me", "status": 200,
+            "contentType": "application/json", "body": "{\"role\":\"admin\"}"}],
+ "rewrites": [{"method": "GET", "path": "/api/menu", "status": 200,
+               "set": [{"pointer": "/data/isAdmin", "value": true}]}],
+ "routes": ["/admin", "/admin/users"], "maxRoutes": 40, "settleMs": 2500, "maxClicksPerRoute": 6}
+```
+
+The profile's JSON Schema is the `unlock-profile` document in `vigolium schema all -j`. A stub path is exact or a
+template (`/api/users/:id`, `/api/{tenant}/x`; one segment per parameter, the
+query is not matched), status 2xx/4xx/5xx, body ≤ 64 KiB. A rewrite matches the
+same way (a stub wins) and changes the REAL answer: `status` (absent keeps it)
+and/or ≤ 20 `set` entries, an RFC 6901 `pointer` (never `""`) and a JSON
+`value` (≤ 64 KiB together; replace or add a member, `-` appends). All or none:
+an answer not JSON, over 4 MiB or missing a container passes unchanged.
+`maxRoutes` 40 (cap 200), `settleMs` 2500 (cap 10000), `maxClicksPerRoute` 6
+(cap 30, 0 off). Stub a bootstrap answer (who am I, role, permission tree);
+rewrite a data answer the view renders from real content with one field changed
+(a menu missing its admin entry). Never fabricate data a report would read.
+
+| Flag | Effect |
+|------|--------|
+| `--profile` | the profile file, or `-` for stdin (required) |
+| `--origin` | refuse the profile unless its origin is exactly this one |
+| `--allow-writes` | let in-scope POST/PUT/PATCH/DELETE reach the target (default: failed in the browser) |
+| `--ignore-scope` / `--require-scope` | as on the other senders |
+
+What it guarantees:
+
+- **Seeds are data.** Storage seeds reach the page as a JSON literal a fixed
+  script parses; routes are call arguments. Nothing from the profile becomes script source.
+- **Stubs are confined.** Only requests on the profile's origin can match; a
+  stub off the origin refuses the profile (exit 2, nothing launched). A stubbed
+  response is answered in the browser, never stored, never listed as a request.
+- **Rewritten answers are never evidence.** The request is sent (same method
+  gate), never stored nor listed as a request; `rewrites_hit` reports it
+  (`upstream_status`, `status`, `applied`, `error`), `rewrites_never_hit` the rest.
+- **Writes are recorded, not sent.** Every non-GET/HEAD/OPTIONS request is
+  failed in the browser and listed in `aborted_writes` by shape (method, URL,
+  header names, body clipped to 8 KiB).
+- **Clicks are bounded.** Per rendered route: the first search, filter, view,
+  edit and export control, then tabs and links, never one the destructive-label
+  guard refuses (delete, logout, approve, …: `clicks_skipped_destructive`,
+  `skipped_controls`). Click requests pass the same gate (`via: "click"`). Under
+  `--allow-writes` nothing is clicked (`clicks_refused: "writes_allowed"`).
+- **Real exchanges are stored** as traffic, source `unlock-walk`, remark
+  `client-unlocked` on a new row (the request is real, the page state was
+  forged). Off-origin exchanges are stored only when the configured scope names
+  their host.
+
+`-j`: `items:[{origin, landing, routes, routes_skipped, stubs_never_hit,
+rewrites_never_hit, clicks_refused, skipped_controls, writes_allowed, totals,
+stored, store_skip}]`; each route (and `landing`) has `route, url, navigation
+(load|client|full), final_url, redirected, title, text_sample,
+requests[{method,url,type,status,record_uuid,via}], aborted_writes, stubs_hit,
+rewrites_hit, clicks[{kind,label,requests,left_route,error}],
+clicks_skipped_destructive`. `redirected: true` means the guard still sent you away — read
+`stubs_never_hit` and the requests before changing the profile. A reached
+endpoint is **not** a finding: confirm it with an anonymous request
+(`vigolium replay`) and let the access-control checks decide.
 
 ## wordlist
 
@@ -334,22 +453,25 @@ behind.
 
 ```bash
 vigolium kit tmp-clean                  # anything untouched for 6h+
+vigolium kit tmp-clean --dry-run        # list what would be removed
 vigolium kit tmp-clean --max-age 1h     # narrower window
 vigolium kit tmp-clean --max-age 0      # everything not held by a running scan
 vigolium kit tmp-clean -j               # machine-readable receipt
 ```
 
 `-j` is a mutation envelope: `changed` (anything removed), `action: "delete"`,
-`items:[{temp_dir, scratch_root, abandoned_removed, legacy_removed, total_removed, duration}]`.
+`items:[{temp_dir, scratch_root, abandoned_removed, legacy_removed, total_removed, duration}]`; with `--dry-run` the counts are what would be removed, `dry_run` is true and `candidates` lists the paths (first 200).
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
 | `--max-age` | duration | `6h` | Only remove scratch untouched for at least this long (`0` removes everything not held by a running scan) |
+| `--dry-run` | bool | `false` | List what would be removed, without removing anything |
 
 A directory held by a **live** scan is never collected, whatever `--max-age`
 says: on Unix the sweeper asks the kernel through a flocked `.lease` file rather
 than guessing from mtime (elsewhere it falls back to a pid check, then age), so
-a long-running scan is safe even at `--max-age 0`.
+a long-running scan is safe even at `--max-age 0`. Loose entries left by older versions carry no owner to check,
+so for them `--max-age` is the only guard: `--max-age 0` removes all of them. On Windows `--max-age 0` is refused.
 
 ---
 
@@ -371,6 +493,7 @@ a long-running scan is safe even at `--max-age 0`.
 - **`js-beautify --max-input-mb` cannot raise the ceiling.** The service takes
   the lower of this and its own limit (16 MiB by default), so a larger value is
   silently ignored. Raise `jstangle.hard_input_mb` in config instead.
-- **Exit 3 gates.** `secret-scan --fail-on-match` and `jwt-crack --fail-on-crack`
-  exit 3 on a hit. Otherwise 0 success, 1 error, 2 usage error — see
-  [agent-loop.md → Exit codes](agent-loop.md#exit-codes).
+- **Exit 3 gates.** `secret-scan --fail-on-match`, `jwt-crack --fail-on-crack`,
+  `viewstate-crack --fail-on-crack` and `cookies --require-match` exit 3 on a hit (or, for `cookies`, a miss).
+  Otherwise 0 success, 1 error, 2 usage error — see
+  [invariants.md → Exit codes](invariants.md#exit-codes).

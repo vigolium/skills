@@ -89,16 +89,19 @@ source, not just a positional URL.
 
 ## Positions: what gets fuzzed
 
-Resolution order — **first match wins**:
+Pick positions **one way** — the run is refused (exit 2) otherwise:
 
 1. **A literal `FUZZ` marker** anywhere in the request (request line, path,
    header name/value, body). Occurrences in the request line are auto-encoded,
    so a payload with spaces (`' OR '1'='1`) stays well-formed. Rename it with
-   `--keyword`.
-2. `--point TYPE:name` — one exact insertion point (repeatable).
-3. `--fuzz-header NAME` — one header by name (repeatable).
-4. `--fuzz method|path|params|headers|cookies|all` — a category.
-5. Nothing given → **every discovered insertion point**.
+   `--keyword`. A marker plus `--point`/`--fuzz`/`--fuzz-header` is a usage error.
+2. No marker: `--point TYPE:name` (one exact insertion point, repeatable),
+   `--fuzz-header NAME` (repeatable), or `--fuzz method|path|params|headers|cookies|all`.
+3. Neither → usage error naming the nearest marker-like token (`FUZ`, `fuzz`).
+   `--fuzz all` is the old "every discovered insertion point".
+
+Headers the request does not carry (`X-Forwarded-For`, `Referer`, …) are left
+out of `headers`/`all` unless `--fuzz headers:synthetic`.
 
 Three opt-in kinds are never in the default set; ask for them by selector:
 
@@ -120,11 +123,20 @@ AMF_PARAM  HEADER  PATH_FOLDER  PATH_FILENAME  PARAM_NAME_URL  PARAM_NAME_BODY
 ENTIRE_BODY
 ```
 
+`--point` takes a point's **identity**, `TYPE:name[#n]`. A name repeated in one
+request is told apart by occurrence — `?id=1&id=2` is `URL_PARAM:id` and
+`URL_PARAM:id#2` — and a JSON key by its dotted path (`JSON_PARAM:user.id`).
+A plain name that only one point carries still works (`JSON_PARAM:id` for the
+only `id`); one that several carry (`:id` with a query and a body `id`) is
+refused with the identities to pick from. `--dry-run` lists every position's
+`id`, and result rows add `position_id` when `position_type:position` alone
+would read the same for two rows.
+
 A wrong `--point` is a hard error that **lists what was actually available** —
 cheaper than guessing:
 
 ```
---point "URL_PARAM:page" not found; available: URL_PARAM:id, HEADER:User-Agent, …
+--point "URL_PARAM:page" not found; available: URL_PARAM:id, URL_PARAM:id#2, HEADER:User-Agent, …
 ```
 
 `--fuzz-header` **injects** a header the request doesn't carry instead of
@@ -339,21 +351,26 @@ never parse the stream. The ranked top results are `items`; the run summary sits
 beside them, and `total` is the full matched count:
 
 ```json
-{ "schema_version":1, "command":"fuzz", "kind":"read", "ok":true,
-  "target":"https://acme.test", "positions":1, "payloads":13,
-  "sent":13, "matched":1, "calibrated":8, "errors":0,
-  "baseline":{"status":200,"length":25,"words":4,"lines":0},
-  "pace":{"rate_limit":0,"concurrency":10,"delay_ms":0},
+{ "schema_version":2, "command":"fuzz", "kind":"read", "ok":true,
+  "sends_traffic":true, "target":"https://acme.test", "positions":1,
+  "payloads":13, "sent":13, "sent_total":19, "matched":1, "calibrated":8,
+  "errors":0, "baseline":{"status":200,"length":25,"words":4,"lines":0,…},
+  "pace":{"rate_limit":100,"concurrency":10,"delay_ms":0,"protocol":"http/1.1"},
   "total":1, "items":[…], "anomalies":[…],
-  "query":"vigolium scan-request -i '…' -m sqli -j", "query_argv":[…] }
+  "next":[{"argv":["vigolium","scan-url","-t","…","-m","sqli","-j"],
+           "why":"confirm the anomalies with the hardened modules",
+           "sends_traffic":true}] }
 ```
 
 The per-payload stream is not written under `-j` unless `-o` names a file
 (`-j --format jsonl` without `-o` is a usage error: two documents on one stdout).
 
 `items` are ranked most-interesting first (status-changed → reflected →
-largest size delta → slowest). **Run the `query`** (or exec `query_argv`) — it
-is a ready confirmation command against the hardened module scanner.
+largest size delta → slowest) and capped by `-n` (default 20, `0` = all).
+`sent` counts payload sends; `sent_total` every request on the wire (baseline
+samples and calibration probes included). The confirmation command against the
+hardened module scanner is `next[0].argv`: it **sends traffic**
+(`sends_traffic: true`), so it is not the read-only `query`.
 
 `--fail-on-match` exits **3** when any result matched, for CI/agent gating.
 
@@ -363,8 +380,9 @@ is a ready confirmation command against the hardened module scanner.
 |------|-----------------|
 | `--dry-run` | resolve positions + payloads and print the exact bytes each would send, with **zero** network traffic — the pre-flight before committing to a big run |
 | `-c/--concurrency` | concurrent requests (default 10); lower it through a proxy |
-| `-r/--rate-limit <req/s>` | cap the whole run across all workers, counting baseline and calibration sends (fractions allowed; `0` = unlimited, the default). Smooth, no burst. Not taken from `scanning.rate_limit` — fuzz is a primitive. The effective pace is echoed on stderr and as `pace` in `-j`/`--dry-run` |
+| `-r/--rate-limit <req/s>` | cap the whole run across all workers, counting baseline and calibration sends (fractions allowed; default 100, `0` = unlimited). Smooth, no burst. Not taken from `scanning.rate_limit` — fuzz is a primitive. The effective pace is echoed on stderr and as `pace` in `-j`/`--dry-run` |
 | `--delay <ms>` | per-worker delay before each request — the polite knob for rate-limited targets |
+| `--max-requests <n>` | refuse a plan that expands to more payload sends (default 10000, `0` = no cap); baseline and calibration sends are not counted |
 | `--timeout` | per-request (default 25s); `--max-time` is the curl alias |
 | `--no-redirects` | stop following 30x (following is the default) |
 | `--max-redirs` | cap the chain instead of severing it (`0` = Go's default of 10). The curl spelling; use it when a target loops redirects and a wordlist run would otherwise spend its budget in the loop |
@@ -385,7 +403,7 @@ mean, or the payload set is empty.
 Burp's Organizer for manual triage. Both need `-B/--burp-bridge-url`.
 
 ```bash
-vigolium fuzz -u <uuid> --class sqli -a \
+vigolium fuzz -u <uuid> --fuzz params --class sqli -a \
   --send-via-burp --http-mode http1 --matches-to-organizer -B http://127.0.0.1:9009
 ```
 
@@ -462,4 +480,4 @@ Exit 3 on a hit; the summary object lands on stdout either way.
   is deliberate.
 - Exit **3** means `--fail-on-match` matched. Exit **1** is an error and exit
   **2** is a usage error (bad flag or value) — three distinct outcomes, not one.
-  Full table: [agent-loop.md → Exit codes](agent-loop.md#exit-codes).
+  Full table: [invariants.md → Exit codes](invariants.md#exit-codes).
